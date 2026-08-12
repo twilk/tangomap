@@ -34,8 +34,11 @@ const {
 }));
 
 vi.mock('@/auth', () => ({ auth: mockAuth }));
-vi.mock('@/db', () => ({
-  db: {
+// The preset write paths run inside db.transaction now. The tx exposes the same spies,
+// and the mock AWAITS the callback so a 42P01 raised inside it still propagates out to
+// the route's catch — which is exactly what this file asserts degrades to 503.
+vi.mock('@/db', () => {
+  const shape = {
     query: {
       themePreset: { findMany: mockFindMany, findFirst: mockPresetFindFirst },
       profile: { findFirst: mockProfileFindFirst },
@@ -44,8 +47,12 @@ vi.mock('@/db', () => ({
     insert: mockInsert,
     update: mockUpdate,
     delete: mockDelete,
-  },
-}));
+    execute: vi.fn(),
+  };
+  return {
+    db: { ...shape, transaction: async (fn: (tx: typeof shape) => unknown) => fn(shape) },
+  };
+});
 
 const loadRoute = () => import('@/app/api/presets/route');
 const loadIdRoute = () => import('@/app/api/presets/[id]/route');

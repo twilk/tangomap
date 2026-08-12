@@ -1,12 +1,19 @@
 import { auth } from '@/auth';
 import { db } from '@/db';
 import { themePreset, profile } from '@/db/schema';
-import { and, eq, ne } from 'drizzle-orm';
+import { and, eq, ne, sql } from 'drizzle-orm';
 import { parseTheme } from '@/src/lib/theme';
 import { isValidPresetName, sanitizePresetName } from '@/src/lib/presets';
 import { isMissingTable } from '@/src/lib/dbSafe';
 
 type Ctx = { params: Promise<{ id: string }> };
+
+/** A rejected PATCH. Thrown inside the transaction so the whole thing rolls back. */
+class PatchError extends Error {
+  constructor(public readonly status: number, public readonly code: string) {
+    super(code);
+  }
+}
 
 async function owned(userId: string, id: string) {
   const row = await db.query.themePreset.findFirst({ where: and(eq(themePreset.id, id), eq(themePreset.userId, userId)) });
@@ -32,51 +39,70 @@ export async function PATCH(req: Request, { params }: Ctx) {
     try { const p = await req.json(); if (!p || typeof p !== 'object' || Array.isArray(p)) throw 0; body = p; }
     catch { return Response.json({ error: 'invalid_body' }, { status: 400 }); }
 
+    // Everything that reads-then-writes runs in ONE transaction under a per-user
+    // advisory lock. A transaction alone is not enough: at READ COMMITTED two concurrent
+    // PATCHes can both see no duplicate name, or both clear each other's shared flag and
+    // then both set their own, leaving 0 or 2 shared. The lock serialises per user; it is
+    // released when the transaction ends, including on rollback.
+    //
+    // Validation failures THROW rather than return, so a rejected PATCH rolls the whole
+    // thing back. Previously a corrupt_preset 422 could commit a rename on its way out.
     const set: Record<string, unknown> = {};
 
-    if (body.name !== undefined) {
-      if (!isValidPresetName(body.name)) return Response.json({ error: 'invalid_name' }, { status: 400 });
-      const name = sanitizePresetName(body.name as string);
-      const siblings = await db.query.themePreset.findMany({ where: and(eq(themePreset.userId, userId), ne(themePreset.id, id)) });
-      if (siblings.some((s) => s.name.toLowerCase() === name.toLowerCase())) return Response.json({ error: 'duplicate' }, { status: 409 });
-      set.name = name;
-    }
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${userId}))`);
 
-    if (body.isShared === true) {
-      const prof = await db.query.profile.findFirst({ where: eq(profile.userId, userId) });
-      // Sharing is gated on a HANDLE ONLY — not isPublic. A dancer can share a theme to
-      // the community gallery without publishing their (isPublic) DNA page; the handle is
-      // all the gallery needs to attribute it.
-      if (!prof?.handle) return Response.json({ error: 'needs_handle' }, { status: 409 });
-      // TODO: wrap in db.transaction — the 0-or-1 clear-then-set spans two statements
-      // (sibling-clear here + the main update below). Accepted for a single-user app.
-      // 0-or-1 shared per user: clear the others first.
-      await db.update(themePreset).set({ isShared: false }).where(and(eq(themePreset.userId, userId), ne(themePreset.id, id)));
-      set.isShared = true;
-    } else if (body.isShared === false) {
-      set.isShared = false;
-    }
-
-    // Only bump the preset row when its DEFINITION actually changed (name/isShared).
-    // A pure {setActive:true} PATCH must NOT touch updatedAt — the Phase 4 gallery sorts
-    // desc(updatedAt), so re-applying your own shared preset must not re-float it.
-    if (Object.keys(set).length > 0) {
-      set.updatedAt = new Date();
-      await db.update(themePreset).set(set).where(and(eq(themePreset.id, id), eq(themePreset.userId, userId)));
-    }
-
-    if (body.setActive === true) {
-      const seeds = parseTheme(row.seeds);
-      if (seeds) {
-        await db.insert(profile).values({ userId, customTheme: seeds, customThemeUpdatedAt: new Date() })
-          .onConflictDoUpdate({ target: profile.userId, set: { customTheme: seeds, customThemeUpdatedAt: new Date() } });
-      } else {
-        // Stored seeds no longer parse — don't report success while doing nothing.
-        return Response.json({ error: 'corrupt_preset' }, { status: 422 });
+      if (body.name !== undefined) {
+        if (!isValidPresetName(body.name)) throw new PatchError(400, 'invalid_name');
+        const name = sanitizePresetName(body.name as string);
+        const siblings = await tx.query.themePreset.findMany({
+          where: and(eq(themePreset.userId, userId), ne(themePreset.id, id)),
+        });
+        if (siblings.some((sib) => sib.name.toLowerCase() === name.toLowerCase())) {
+          throw new PatchError(409, 'duplicate');
+        }
+        set.name = name;
       }
-    }
+
+      if (body.isShared === true) {
+        const prof = await tx.query.profile.findFirst({ where: eq(profile.userId, userId) });
+        // Sharing is gated on a HANDLE ONLY — not isPublic. A dancer can share a theme to
+        // the community gallery without publishing their (isPublic) DNA page; the handle is
+        // all the gallery needs to attribute it.
+        if (!prof?.handle) throw new PatchError(409, 'needs_handle');
+        // 0-or-1 shared per user: clear the others, then set this one, atomically.
+        await tx.update(themePreset).set({ isShared: false })
+          .where(and(eq(themePreset.userId, userId), ne(themePreset.id, id)));
+        set.isShared = true;
+      } else if (body.isShared === false) {
+        set.isShared = false;
+      }
+
+      // Only bump the preset row when its DEFINITION actually changed (name/isShared).
+      // A pure {setActive:true} PATCH must NOT touch updatedAt — the Phase 4 gallery sorts
+      // desc(updatedAt), so re-applying your own shared preset must not re-float it.
+      if (Object.keys(set).length > 0) {
+        set.updatedAt = new Date();
+        await tx.update(themePreset).set(set)
+          .where(and(eq(themePreset.id, id), eq(themePreset.userId, userId)));
+      }
+
+      if (body.setActive === true) {
+        const seeds = parseTheme(row.seeds);
+        // Stored seeds no longer parse — don't report success while doing nothing, and
+        // don't leave a half-applied rename behind either.
+        if (!seeds) throw new PatchError(422, 'corrupt_preset');
+        await tx.insert(profile).values({ userId, customTheme: seeds, customThemeUpdatedAt: new Date() })
+          .onConflictDoUpdate({
+            target: profile.userId,
+            set: { customTheme: seeds, customThemeUpdatedAt: new Date() },
+          });
+      }
+    });
+
     return Response.json({ ok: true });
   } catch (err) {
+    if (err instanceof PatchError) return Response.json({ error: err.code }, { status: err.status });
     if (isMissingTable(err)) return Response.json({ error: 'not_ready' }, { status: 503 });
     throw err;
   }
