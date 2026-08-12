@@ -1,7 +1,7 @@
 import { auth } from '@/auth';
 import { db } from '@/db';
 import { themePreset } from '@/db/schema';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { parseTheme } from '@/src/lib/theme';
 import { isValidPresetName, sanitizePresetName, canSavePreset } from '@/src/lib/presets';
 import { isMissingTable } from '@/src/lib/dbSafe';
@@ -47,16 +47,26 @@ export async function POST(req: Request) {
   // 42P01 — return a clean 503 not_ready (feature dormant) rather than 500. Any other
   // error re-throws so real bugs are never swallowed.
   try {
-    // TODO: wrap the cap/duplicate check + insert in db.transaction — the read-then-insert
-    // is TOCTOU (a concurrent POST could exceed the cap). Accepted for a single-user app.
-    const existing = await db.query.themePreset.findMany({ where: eq(themePreset.userId, userId) });
-    const check = canSavePreset(existing.map((e) => e.name), name);
-    if (!check.ok) return Response.json({ error: check.reason }, { status: 409 });
-
-    const [row] = await db.insert(themePreset)
-      .values({ userId, name, seeds, isShared: false })
-      .returning();
-    return Response.json(toDTO(row));
+    // The cap/duplicate check and the insert are one atomic unit, serialised per user.
+    //
+    // A transaction ALONE would not fix this. At READ COMMITTED two concurrent POSTs can
+    // both read four presets, both pass canSavePreset, and both insert — five becomes six.
+    // Transactions give atomicity, not protection from phantom inserts. The advisory lock
+    // is what actually serialises: it is keyed on the user, held to the end of the
+    // transaction, and released automatically even if we throw. Costs no schema change and
+    // no cross-user contention, because two different dancers hash to different keys.
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${userId}))`);
+      const existing = await tx.query.themePreset.findMany({ where: eq(themePreset.userId, userId) });
+      const check = canSavePreset(existing.map((e) => e.name), name);
+      if (!check.ok) return { ok: false as const, reason: check.reason };
+      const [row] = await tx.insert(themePreset)
+        .values({ userId, name, seeds, isShared: false })
+        .returning();
+      return { ok: true as const, row };
+    });
+    if (!outcome.ok) return Response.json({ error: outcome.reason }, { status: 409 });
+    return Response.json(toDTO(outcome.row));
   } catch (err) {
     if (isMissingTable(err)) return Response.json({ error: 'not_ready' }, { status: 503 });
     throw err;

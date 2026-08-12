@@ -8,18 +8,30 @@ const {
   mockFindMany, mockPresetFindFirst, mockProfileFindFirst,
   mockInsert, mockValues, mockReturning, mockOnConflict,
   mockUpdate, mockSet, mockUpdateWhere,
-  mockDelete, mockDeleteWhere,
+  mockDelete, mockDeleteWhere, mockExecute, txDepth,
 } = vi.hoisted(() => ({
   mockAuth: vi.fn(),
   mockFindMany: vi.fn(), mockPresetFindFirst: vi.fn(), mockProfileFindFirst: vi.fn(),
   mockInsert: vi.fn(), mockValues: vi.fn(), mockReturning: vi.fn(), mockOnConflict: vi.fn(),
   mockUpdate: vi.fn(), mockSet: vi.fn(), mockUpdateWhere: vi.fn(),
   mockDelete: vi.fn(), mockDeleteWhere: vi.fn(),
+  mockExecute: vi.fn(),
+  // Non-zero while the db.transaction callback is running, so a test can assert that
+  // a write happened INSIDE a transaction — the property a mock can actually prove.
+  txDepth: { n: 0 },
 }));
 
 vi.mock('@/auth', () => ({ auth: mockAuth }));
-vi.mock('@/db', () => ({
-  db: {
+// The routes now run their read-then-write work inside db.transaction(). The factory
+// hands the callback a `tx` exposing the SAME spies as `db`, so every existing assertion
+// about insert/update/query still holds — and a thrown PatchError still propagates out,
+// which is what the rollback behaviour relies on.
+//
+// dbShape is built INSIDE the factory on purpose: vi.mock is hoisted above any const
+// declared in module scope, so referencing an outer const here is a ReferenceError that
+// surfaces as "no tests" rather than a useful failure.
+vi.mock('@/db', () => {
+  const shape = {
     query: {
       themePreset: { findMany: mockFindMany, findFirst: mockPresetFindFirst },
       profile: { findFirst: mockProfileFindFirst },
@@ -27,8 +39,21 @@ vi.mock('@/db', () => ({
     insert: mockInsert,
     update: mockUpdate,
     delete: mockDelete,
-  },
-}));
+    execute: mockExecute,
+  };
+  return {
+    db: {
+      ...shape,
+      // MUST await: the callback is async, so returning its promise unawaited would
+      // decrement the depth before any write inside it has run, and every enclosure
+      // assertion below would silently read zero.
+      transaction: async (fn: (tx: typeof shape) => unknown) => {
+        txDepth.n += 1;
+        try { return await fn(shape); } finally { txDepth.n -= 1; }
+      },
+    },
+  };
+});
 
 const load = () => import('@/app/api/presets/route');
 const loadId = () => import('@/app/api/presets/[id]/route');
@@ -240,6 +265,42 @@ describe('presets [id] API', () => {
     const res = await (await loadId()).PATCH(patch({ setActive: true }), ctx());
     expect(res.status).toBe(422);
     expect(await res.json()).toEqual({ error: 'corrupt_preset' });
+    expect(mockInsert).not.toHaveBeenCalled();
+  });
+
+  test('every preset write happens INSIDE a transaction', async () => {
+    // A mock cannot prove Postgres rolled anything back. What it CAN prove is the
+    // mechanism: that the read-then-write work is enclosed in db.transaction, which is
+    // what makes rollback possible at all. If someone later moves an update out of the
+    // callback "to simplify", this fails.
+    const depths: number[] = [];
+    mockUpdate.mockImplementation(() => { depths.push(txDepth.n); return { set: mockSet }; });
+    mockAuth.mockResolvedValue({ user: { id: 'u1' } });
+    mockPresetFindFirst.mockResolvedValue(ownedRow);
+    mockFindMany.mockResolvedValue([]);
+    const res = await (await loadId()).PATCH(patch({ name: 'Renamed' }), ctx());
+    expect(res.status).toBe(200);
+    expect(depths.length).toBeGreaterThan(0);
+    expect(depths.every((d) => d > 0)).toBe(true);
+  });
+
+  test('a failed setActive does not commit a rename alongside it', async () => {
+    // Before the transaction, this PATCH returned 422 AND kept the rename. Now the
+    // rename is enclosed with the failure, so a real database discards both.
+    mockAuth.mockResolvedValue({ user: { id: 'u1' } });
+    mockFindMany.mockResolvedValue([]);
+    mockPresetFindFirst.mockResolvedValue({ ...ownedRow, seeds: { v: 1, ground: '#000000', ink: '#010101', accent: '#020202', accent2: '#030303' } });
+    let threwInsideTx = false;
+    mockUpdate.mockImplementation(() => { expect(txDepth.n).toBeGreaterThan(0); return { set: mockSet }; });
+    try {
+      const res = await (await loadId()).PATCH(patch({ name: 'Renamed', setActive: true }), ctx());
+      expect(res.status).toBe(422);
+      expect(await res.json()).toEqual({ error: 'corrupt_preset' });
+      threwInsideTx = true;
+    } finally {
+      expect(threwInsideTx).toBe(true);
+    }
+    // The profile upsert never ran — the failure precedes it.
     expect(mockInsert).not.toHaveBeenCalled();
   });
 
