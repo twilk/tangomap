@@ -52,8 +52,41 @@
 .tm-vidpart:hover{border-color:var(--tm-ember); color:var(--tm-ink)}
 .tm-vidpart.on{border-color:transparent; background:var(--tm-ember-s); color:var(--tm-ember); font-weight:600}
 .tm-vidpart:focus-visible{outline:2px solid var(--tm-ember); outline-offset:2px}
-.tm-skvideo{position:relative; width:100%; aspect-ratio:16/9; border-radius:12px; overflow:hidden; border:1px solid var(--tm-line); background:#000; margin:6px 0 12px}
+/* The letterbox surface. This used to be a hardcoded black literal, which this repo
+   forbids; --tm-panel2 also makes the bars read as part of the app instead of a hole.
+   The ratio is a variable because the video's real proportions are unknowable from
+   here (cross-origin Drive iframe), so the viewer chooses. max-height keeps a tall
+   video from pushing the rest of the page off the screen. */
+.tm-skvideo{position:relative; width:100%; aspect-ratio:var(--tm-vid-ratio,16/9); max-height:78vh; margin-inline:auto; border-radius:12px; overflow:hidden; border:1px solid var(--tm-line); background:var(--tm-panel2); margin-block:6px 12px}
+.tm-skvideo.tall{--tm-vid-ratio:9/16; max-width:min(100%,calc(78vh * 9 / 16))}
 .tm-skvideo iframe{position:absolute; inset:0; width:100%; height:100%; border:0}
+
+/* Click-to-load poster: fills the same box the player will occupy, so nothing shifts
+   when the iframe replaces it. */
+.tm-vidposter{position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; width:100%; height:100%; border:0; background:transparent; color:var(--tm-ink); cursor:pointer; font-family:var(--sans); padding:16px; text-align:center}
+.tm-vidposter:hover .tm-vidplay{border-color:var(--tm-ember); color:var(--tm-ember)}
+.tm-vidposter:focus-visible{outline:2px solid var(--tm-focus); outline-offset:-4px; border-radius:12px}
+.tm-vidplay{display:grid; place-items:center; width:56px; height:56px; border-radius:50%; border:1px solid var(--tm-line); color:var(--tm-muted); background:var(--tm-panel); transition:border-color .15s,color .15s}
+.tm-vidposter-label{font-size:14px; font-weight:600}
+.tm-vidposter-note{font-family:var(--mono); font-size:10px; letter-spacing:.06em; text-transform:uppercase; color:var(--tm-faint)}
+
+/* Shape control. Only rendered once the player is open — before that there is
+   nothing to reshape. */
+.tm-vidfit{display:flex; align-items:center; gap:6px; margin:0 0 12px}
+.tm-vidfit-lbl{font-family:var(--mono); font-size:9.5px; letter-spacing:.08em; text-transform:uppercase; color:var(--tm-faint); margin-right:2px}
+.tm-vidfit-btn{font-family:var(--sans); font-size:12px; padding:5px 12px; border:1px solid var(--tm-line); border-radius:999px; background:transparent; color:var(--tm-muted); cursor:pointer; transition:border-color .15s,color .15s,background .15s}
+.tm-vidfit-btn:hover{border-color:var(--tm-ember); color:var(--tm-ink)}
+.tm-vidfit-btn.on{border-color:transparent; background:var(--tm-ember-s); color:var(--tm-ember); font-weight:600}
+.tm-vidfit-btn:focus-visible{outline:2px solid var(--tm-focus); outline-offset:2px}
+
+/* Touch targets. knowledge.css never had a coarse-pointer block, so the fixes in
+   #51/#52 did not reach these — the part buttons were about 28x27px. Both axes,
+   because min-height alone leaves a tall sliver (the mistake fixed twice already
+   elsewhere in this codebase). */
+@media (max-width: 767px), (pointer: coarse) {
+  .tm-vidpart,
+  .tm-vidfit-btn{min-height:44px; min-width:44px; display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box}
+}
 
 /* "Mostly useful with" — prerequisites (builds on) + reverse edges (leads to),
    reusing the /skills index cards (.tm-skgrid/.tm-skcard). */
