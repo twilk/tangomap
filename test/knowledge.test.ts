@@ -48,11 +48,15 @@ test('every skill stores its videos as a non-empty list of Drive urls', () => {
     if (!('videos' in c)) continue;
     expect(Array.isArray(c.videos), s.slug).toBe(true);
     expect(c.videos!.length, s.slug).toBeGreaterThan(0);
-    for (const u of c.videos!) expect(u, s.slug).toMatch(/^https:\/\/drive\.google\.com\/file\/d\/[^/]+/);
+    // Entries may be a bare URL string or { url, ratio } — assert on whichever shape.
+    for (const v of c.videos!) {
+      const url = typeof v === 'string' ? v : v.url;
+      expect(url, s.slug).toMatch(/^https:\/\/drive\.google\.com\/file\/d\/[^/]+/);
+    }
   }
 });
 
 test('no clip is claimed by two skills', () => {
-  const ids = SKILLS.flatMap((s) => getVideos(getSkillContent(s.slug))).map((u) => u.match(/\/d\/([^/?]+)/)?.[1]);
+  const ids = SKILLS.flatMap((s) => getVideos(getSkillContent(s.slug))).map((v) => v.url.match(/\/d\/([^/?]+)/)?.[1]);
   expect(ids.length).toBe(new Set(ids).size);
 });

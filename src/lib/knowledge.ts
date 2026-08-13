@@ -11,7 +11,7 @@ export type SkillContent = {
   /** Lesson videos (Drive). A lesson is often filmed in several takes, so this is
    * a list — the whole set belongs to the skill, and the viewer picks a part.
    * Gated: see src/lib/teachers.ts + /api/skill-video. */
-  videos?: string[];
+  videos?: VideoEntry[];
   lessonRefs?: string[];
 };
 
@@ -33,10 +33,37 @@ export function slugsWithVideo(): string[] {
     .map(([slug]) => slug);
 }
 
+/**
+ * A clip. A bare string means "shape unknown" — the player falls back to a viewer
+ * toggle. An object carries an authored `ratio` for footage whose shape we actually
+ * know, e.g. a take shot on a phone.
+ *
+ * Deliberately a union so the ~56 existing string entries stay valid and untouched:
+ * only the EXCEPTIONS need marking, which is the difference between an afternoon of
+ * transcription and a two-minute edit. The shape of a cross-origin Drive player
+ * cannot be measured from the app, so this is the only way the app can ever know it.
+ */
+export type VideoEntry = string | { url: string; ratio?: string };
+
+/** One clip, normalised. `ratio` is absent unless it was authored. */
+export type Video = { url: string; ratio?: string };
+
+/** `w/h`, both 1-4 digits — the CSS aspect-ratio form, e.g. "9/16". */
+const RATIO_RE = /^\d{1,4}\/\d{1,4}$/;
+
 /** The clips for a skill, ignoring empty/malformed entries. */
-export function getVideos(c: SkillContent | null | undefined): string[] {
+export function getVideos(c: SkillContent | null | undefined): Video[] {
   if (!c || !Array.isArray(c.videos)) return [];
-  return c.videos.filter((u): u is string => typeof u === 'string' && u.length > 0);
+  return c.videos.flatMap((v): Video[] => {
+    if (typeof v === 'string') return v.length > 0 ? [{ url: v }] : [];
+    if (!v || typeof v !== 'object') return [];
+    const url = typeof v.url === 'string' ? v.url : '';
+    if (!url) return [];
+    // An unparseable ratio is dropped rather than passed to CSS, where it would
+    // silently collapse the box to auto height.
+    const ratio = typeof v.ratio === 'string' && RATIO_RE.test(v.ratio) ? v.ratio : undefined;
+    return [ratio ? { url, ratio } : { url }];
+  });
 }
 
 /** Short overviews for the 13 categories (shown on the /skills index and skill pages). */

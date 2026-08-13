@@ -1,5 +1,5 @@
 'use client';
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 
 /**
  * Gated lesson videos. Mounted on every skill page, so the static HTML is
@@ -35,8 +35,10 @@ function drivePreview(url: string): string | null {
   return m ? `https://drive.google.com/file/d/${m[1]}/preview` : null;
 }
 
+type Clip = { url: string; ratio?: string };
+
 export function SkillVideo({ slug }: { slug: string }) {
-  const [videos, setVideos] = useState<string[]>([]);
+  const [videos, setVideos] = useState<Clip[]>([]);
   const [part, setPart] = useState(0);
   // The viewer has asked for the player. Resets per skill so navigating to another
   // page does not silently mount a second Drive player.
@@ -71,8 +73,18 @@ export function SkillVideo({ slug }: { slug: string }) {
       .then((r) => (r.ok ? r.json() : { videos: [] }))
       .then((d) => {
         if (!alive) return;
-        const list = Array.isArray(d?.videos) ? d.videos.filter((u: unknown) => typeof u === 'string' && u) : [];
-        setVideos(list as string[]);
+        // The API may send either shape; normalise once here so the render path
+        // never has to ask which it got.
+        const raw = Array.isArray(d?.videos) ? d.videos : [];
+        const list: Clip[] = raw.flatMap((v: unknown) => {
+          if (typeof v === 'string') return v ? [{ url: v }] : [];
+          if (v && typeof v === 'object' && typeof (v as Clip).url === 'string' && (v as Clip).url) {
+            const { url, ratio } = v as Clip;
+            return [ratio ? { url, ratio } : { url }];
+          }
+          return [];
+        });
+        setVideos(list);
       })
       .catch(() => {});
     return () => {
@@ -82,7 +94,11 @@ export function SkillVideo({ slug }: { slug: string }) {
 
   if (videos.length === 0) return null;
   const current = videos[Math.min(part, videos.length - 1)];
-  const embed = drivePreview(current);
+  const embed = drivePreview(current.url);
+  // An authored ratio means the app KNOWS this clip's shape, so it sets the box and
+  // the manual control disappears — there is nothing left to guess. Without one we
+  // fall back to the viewer's remembered choice.
+  const authored = current.ratio;
 
   return (
     <section className="tm-sec">
@@ -115,7 +131,10 @@ export function SkillVideo({ slug }: { slug: string }) {
 
       {embed && (
         <>
-          <div className={`tm-skvideo${fit === 'tall' ? ' tall' : ''}`}>
+          <div
+            className={`tm-skvideo${!authored && fit === 'tall' ? ' tall' : ''}`}
+            style={authored ? ({ '--tm-vid-ratio': authored } as React.CSSProperties) : undefined}
+          >
             {open ? (
               <iframe
                 key={`${current}-${fit}`}
@@ -139,7 +158,7 @@ export function SkillVideo({ slug }: { slug: string }) {
             )}
           </div>
 
-          {open && (
+          {open && !authored && (
             <div className="tm-vidfit" role="group" aria-label="Video shape">
               <span className="tm-vidfit-lbl">Shape</span>
               <button
@@ -162,7 +181,7 @@ export function SkillVideo({ slug }: { slug: string }) {
           )}
         </>
       )}
-      <a className="tm-link-inline" href={current} target="_blank" rel="noopener noreferrer">
+      <a className="tm-link-inline" href={current.url} target="_blank" rel="noopener noreferrer">
         Open in Google Drive →
       </a>
     </section>
