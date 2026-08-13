@@ -116,6 +116,40 @@ describe('SkillVideo — shape control', () => {
   });
 });
 
+describe('SkillVideo — authored ratio', () => {
+  const TALL = { url: DRIVE, ratio: '9/16' };
+
+  test('an authored ratio sets the box and REPLACES the manual control', async () => {
+    // When the app knows the shape there is nothing left for the viewer to guess,
+    // so the toggle disappears rather than offering a redundant choice.
+    mockVideos([TALL] as unknown as string[]);
+    await render();
+    await act(async () => { poster()!.click(); await flush(); });
+    const box = container.querySelector<HTMLElement>('.tm-skvideo')!;
+    expect(box.style.getPropertyValue('--tm-vid-ratio')).toBe('9/16');
+    expect(container.querySelector('.tm-vidfit')).toBeNull();
+  });
+
+  test('an authored ratio overrides a remembered Tall/Wide preference', async () => {
+    localStorage.setItem('tsm-video-fit', 'tall');
+    mockVideos([{ url: DRIVE, ratio: '4/3' }] as unknown as string[]);
+    await render();
+    await act(async () => { poster()!.click(); await flush(); });
+    const box = container.querySelector<HTMLElement>('.tm-skvideo')!;
+    expect(box.style.getPropertyValue('--tm-vid-ratio')).toBe('4/3');
+    // The remembered preference must not also apply the .tall class on top.
+    expect(box.className).not.toContain('tall');
+  });
+
+  test('a clip with no authored ratio still gets the viewer toggle', async () => {
+    mockVideos([DRIVE]);
+    await render();
+    await act(async () => { poster()!.click(); await flush(); });
+    expect(container.querySelector('.tm-vidfit')).not.toBeNull();
+    expect(container.querySelector<HTMLElement>('.tm-skvideo')!.style.getPropertyValue('--tm-vid-ratio')).toBe('');
+  });
+});
+
 describe('SkillVideo — multi-part playlist', () => {
   const THREE = [DRIVE, 'https://drive.google.com/file/d/DEF456/view', 'https://drive.google.com/file/d/GHI789/view'];
 
